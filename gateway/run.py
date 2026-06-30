@@ -1688,6 +1688,7 @@ from gateway.platforms.base import (
     _reply_anchor_for_event,
     merge_pending_message_event,
 )
+from gateway.profile_router import match_profile_route
 from gateway.restart import (
     DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT,
     GATEWAY_FATAL_CONFIG_EXIT_CODE,
@@ -1753,6 +1754,8 @@ def _own_policy_open_startup_violation(config) -> Optional[str]:
 # session from bypassing the "already running" guard during the async gap
 # between the guard check and actual agent creation.
 _AGENT_PENDING_SENTINEL = object()
+_PROFILE_ROUTE_AFFINITY_TTL_SECONDS = 30 * 60
+_PROFILE_ROUTE_CONTROL_COMMANDS = frozenset({"approve", "deny", "stop"})
 
 
 def _resolve_runtime_agent_kwargs() -> dict:
@@ -2753,6 +2756,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # cannot grow unbounded over a long-running gateway lifetime.
         self._session_sources: "OrderedDict[str, SessionSource]" = OrderedDict()
         self._session_sources_max = 512
+        # Ephemeral profile-router affinity for Telegram control commands.
+        # identity_key (unprofiled source session) -> session_key -> metadata.
+        # In-memory only; never persisted.
+        self._profile_route_affinity: "OrderedDict[str, OrderedDict[str, Dict[str, Any]]]" = OrderedDict()
 
         # Cache AIAgent instances per session to preserve prompt caching.
         # Without this, a new AIAgent is created per message, rebuilding the
@@ -3284,6 +3291,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
     def _session_key_for_source(self, source: SessionSource) -> str:
         """Resolve the current session key for a source, honoring gateway config when available."""
+        config = getattr(self, "config", None)
+        if getattr(source, "profile", None):
+            return build_session_key(
+                source,
+                group_sessions_per_user=getattr(config, "group_sessions_per_user", True),
+                thread_sessions_per_user=getattr(config, "thread_sessions_per_user", False),
+                profile=source.profile,
+            )
         if hasattr(self, "session_store") and self.session_store is not None:
             try:
                 session_key = self.session_store._generate_session_key(source)
@@ -3291,7 +3306,6 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     return session_key
             except Exception:
                 pass
-        config = getattr(self, "config", None)
         # Mirror SessionStore._resolve_profile_for_key so this fallback path
         # produces the same namespace as the primary path: None (legacy
         # agent:main) unless multiplexing is on, then the active profile.
@@ -3311,6 +3325,136 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             thread_sessions_per_user=getattr(config, "thread_sessions_per_user", False),
             profile=_profile,
         )
+
+    def _profile_route_affinity_store(self):
+        store = getattr(self, "_profile_route_affinity", None)
+        if store is None:
+            store = OrderedDict()
+            self._profile_route_affinity = store
+        return store
+
+    def _profile_route_affinity_identity(self, source: SessionSource) -> str:
+        """Return the unprofiled Telegram session identity for affinity lookup."""
+        if source is None or source.platform != Platform.TELEGRAM:
+            return ""
+        config = getattr(self, "config", None)
+        try:
+            source = dataclasses.replace(source, profile=None)
+        except Exception:
+            source.profile = None
+        return build_session_key(
+            source,
+            group_sessions_per_user=getattr(config, "group_sessions_per_user", True),
+            thread_sessions_per_user=getattr(config, "thread_sessions_per_user", False),
+            profile=None,
+        )
+
+    def _prune_profile_route_affinity(self) -> None:
+        store = self._profile_route_affinity_store()
+        now = time.time()
+        for identity_key, candidates in list(store.items()):
+            for session_key, meta in list(candidates.items()):
+                if float(meta.get("expires_at", 0) or 0) <= now:
+                    candidates.pop(session_key, None)
+            if not candidates:
+                store.pop(identity_key, None)
+
+    def _remember_profile_route_affinity(self, source: SessionSource, session_key: str) -> None:
+        """Remember a non-empty Telegram profile-router turn for control commands."""
+        if not session_key or source is None or source.platform != Platform.TELEGRAM:
+            return
+        profile = (getattr(source, "profile", None) or "").strip()
+        if not profile:
+            return
+        identity_key = self._profile_route_affinity_identity(source)
+        if not identity_key:
+            return
+        store = self._profile_route_affinity_store()
+        candidates = store.get(identity_key)
+        if candidates is None:
+            candidates = OrderedDict()
+            store[identity_key] = candidates
+        now = time.time()
+        created_at = candidates.get(session_key, {}).get("created_at", now)
+        candidates[session_key] = {
+            "profile": profile,
+            "session_key": session_key,
+            "created_at": created_at,
+            "updated_at": now,
+            "expires_at": now + _PROFILE_ROUTE_AFFINITY_TTL_SECONDS,
+        }
+        candidates.move_to_end(session_key)
+        store.move_to_end(identity_key)
+        self._prune_profile_route_affinity()
+
+    def _forget_profile_route_affinity(self, session_key: str) -> None:
+        if not session_key:
+            return
+        store = self._profile_route_affinity_store()
+        for identity_key, candidates in list(store.items()):
+            candidates.pop(session_key, None)
+            if not candidates:
+                store.pop(identity_key, None)
+
+    def _profile_route_affinity_live_candidates(self, source: SessionSource, command: str) -> list:
+        """Return live, unambiguous candidates for /approve, /deny, or /stop."""
+        command = (command or "").lower()
+        if command not in _PROFILE_ROUTE_CONTROL_COMMANDS:
+            return []
+        identity_key = self._profile_route_affinity_identity(source)
+        if not identity_key:
+            return []
+        self._prune_profile_route_affinity()
+        store = self._profile_route_affinity_store()
+        candidates = store.get(identity_key) or {}
+        if not candidates:
+            return []
+
+        has_blocking_approval = None
+        if command in {"approve", "deny"}:
+            try:
+                from tools.approval import has_blocking_approval as _has_blocking_approval
+                has_blocking_approval = _has_blocking_approval
+            except Exception:
+                has_blocking_approval = None
+
+        live = []
+        for session_key, meta in list(candidates.items()):
+            has_running_agent = session_key in getattr(self, "_running_agents", {})
+            has_approval = bool(has_blocking_approval and has_blocking_approval(session_key))
+            if not has_running_agent and not has_approval:
+                candidates.pop(session_key, None)
+                continue
+            if command in {"approve", "deny"} and has_approval:
+                live.append(meta)
+            elif command == "stop" and has_running_agent:
+                live.append(meta)
+        if not candidates:
+            store.pop(identity_key, None)
+        return live
+
+    def _apply_profile_route_control_affinity(self, event: MessageEvent, source: SessionSource) -> Optional[str]:
+        """Route /approve, /deny, /stop to an active routed profile session when exact."""
+        if source is None or source.platform != Platform.TELEGRAM:
+            return None
+        command = event.get_command() if event else None
+        if command not in _PROFILE_ROUTE_CONTROL_COMMANDS:
+            return None
+        live = self._profile_route_affinity_live_candidates(source, command)
+        if not live:
+            return None
+        if len(live) > 1:
+            labels = ", ".join(sorted({str(item.get("profile") or "?") for item in live}))
+            return (
+                f"Mehrere geroutete Profil-Sessions passen zu `/{command}` "
+                f"({labels}). Bitte warte, bis nur eine aktiv ist."
+            )
+        profile = str(live[0].get("profile") or "").strip()
+        if not profile:
+            return None
+        source.profile = profile
+        event.source = source
+        return None
 
     def _telegram_topic_mode_enabled(self, source: SessionSource) -> bool:
         """Return whether Telegram DM topic mode is active for this chat."""
@@ -8509,6 +8653,24 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     self.pairing_store._record_rate_limit(platform_name, source.user_id)
             return None
         
+        # Profile router: reserved Telegram commands route one turn into a
+        # target profile before any session key is built below. The parser is
+        # allowlist-only, so all other slash commands (/new, /stop, /approve,
+        # /deny, etc.) fall through unchanged to the existing Hermes flow.
+        if source.platform == Platform.TELEGRAM:
+            _profile_route = match_profile_route(event.text or "")
+            if _profile_route is not None:
+                if _profile_route.empty:
+                    return _profile_route.empty_help
+                source.profile = _profile_route.profile
+                event.source = source
+                event.text = _profile_route.rewritten_text
+                event._profile_route_command = _profile_route.command
+
+        _affinity_response = self._apply_profile_route_control_affinity(event, source)
+        if _affinity_response is not None:
+            return _affinity_response
+
         # Intercept messages that are responses to a pending /update prompt.
         # The update process (detached) wrote .update_prompt.json; the watcher
         # forwarded it to the user; now the user's reply goes back via
@@ -10140,6 +10302,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         )
 
         # Get or create session
+        _profile_route_forced = bool(getattr(source, "profile", None)) and not getattr(
+            getattr(self.session_store, "config", None), "multiplex_profiles", False
+        )
         # Topic-mode DMs: rewrite a stale/foreign thread_id to the user's
         # last-active topic so a cross-topic Reply or stripped plain reply
         # doesn't fragment the conversation across sessions.
@@ -10155,9 +10320,24 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             except Exception:
                 pass
 
-        session_entry = self.session_store.get_or_create_session(source)
+        if _profile_route_forced:
+            _store_config = getattr(self.session_store, "config", None)
+            _old_multiplex = getattr(_store_config, "multiplex_profiles", False)
+            try:
+                setattr(_store_config, "multiplex_profiles", True)
+                session_entry = self.session_store.get_or_create_session(source)
+            finally:
+                try:
+                    setattr(_store_config, "multiplex_profiles", _old_multiplex)
+                except Exception:
+                    pass
+        else:
+            session_entry = self.session_store.get_or_create_session(source)
         session_key = session_entry.session_key
         self._cache_session_source(session_key, source)
+        if getattr(event, "_profile_route_command", None):
+            self._remember_profile_route_affinity(source, session_key)
+
         if await asyncio.to_thread(self._is_telegram_topic_lane, source):
             try:
                 binding = (await self._session_db.get_telegram_topic_binding(
@@ -15051,6 +15231,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         self._running_agents_ts.pop(session_key, None)
         if hasattr(self, "_busy_ack_ts"):
             self._busy_ack_ts.pop(session_key, None)
+        self._forget_profile_route_affinity(session_key)
         # Turn boundary: a running-agent slot was just released.  Persist the
         # new (lower) in-flight count so the dashboard readout stays current
         # between lifecycle transitions.  Preserves gateway_state (see
@@ -15062,6 +15243,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         """Clear per-session control state that must not survive a boundary switch."""
         if not session_key:
             return
+        self._forget_profile_route_affinity(session_key)
 
         pending_skills_reload_notes = getattr(
             self, "_pending_skills_reload_notes", None
@@ -15835,10 +16017,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         run the whole turn inside ``_profile_runtime_scope`` so config/skills/
         memory resolve to that profile's home AND credentials resolve from that
         profile's secret scope (never the process-global ``os.environ``). When
-        multiplexing is off this is a transparent pass-through — zero behavior
-        change for single-profile gateways.
+        multiplexing is off this stays a pass-through unless a reserved profile
+        router command explicitly set ``source.profile`` for this turn.
         """
-        if not getattr(getattr(self, "config", None), "multiplex_profiles", False):
+        if (
+            not getattr(getattr(self, "config", None), "multiplex_profiles", False)
+            and not getattr(source, "profile", None)
+        ):
             return await self._run_agent_inner(
                 message, context_prompt, history, source, session_id,
                 session_key=session_key, run_generation=run_generation,

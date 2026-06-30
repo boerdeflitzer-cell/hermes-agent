@@ -1,0 +1,118 @@
+"""Unit tests for the isolated Telegram profile-router parser."""
+
+from gateway.profile_router import PROFILE_ROUTES, match_profile_route
+
+
+ROUTE_CASES = {
+    "/trading NQ1 analysieren": ("trading", "trading", "Trading", "NQ1 analysieren"),
+    "/research Thema": ("research", "research", "Research", "Thema"),
+    "/youtube https://youtu.be/abc zusammenfassen": (
+        "youtube",
+        "research",
+        "YouTube",
+        "https://youtu.be/abc zusammenfassen",
+    ),
+    "/code Projekt prüfen": ("code", "coding", "Code", "Projekt prüfen"),
+    "/office Text erstellen": ("office", "office", "Office", "Text erstellen"),
+    "/wiki Notiz suchen": ("wiki", "obsidian", "Wiki", "Notiz suchen"),
+}
+
+
+def test_all_six_routes_match_expected_profile_label_and_text():
+    for text, (command, profile, label, user_text) in ROUTE_CASES.items():
+        match = match_profile_route(text)
+
+        assert match is not None
+        assert match.command == command
+        assert match.profile == profile
+        assert match.label == label
+        assert match.user_text == user_text
+        assert match.empty is False
+
+
+def test_rest_text_extraction_preserves_user_instruction():
+    match = match_profile_route("/trading NQ1 analysieren")
+
+    assert match is not None
+    assert match.command == "trading"
+    assert match.profile == "trading"
+    assert match.label == "Trading"
+    assert match.user_text == "NQ1 analysieren"
+    assert match.rewritten_text == "NQ1 analysieren"
+    assert match.empty is False
+
+
+def test_telegram_bot_mention_is_stripped_from_command():
+    match = match_profile_route("/trading@BotName NQ1 analysieren")
+
+    assert match is not None
+    assert match.command == "trading"
+    assert match.profile == "trading"
+    assert match.label == "Trading"
+    assert match.user_text == "NQ1 analysieren"
+
+
+def test_empty_commands_are_recognized_with_help_text():
+    for command, route in PROFILE_ROUTES.items():
+        match = match_profile_route(f"/{command}")
+
+        assert match is not None
+        assert match.command == command
+        assert match.profile == route.profile
+        assert match.label == route.label
+        assert match.user_text == ""
+        assert match.rewritten_text == ""
+        assert match.empty is True
+        assert route.label in match.empty_help
+        assert f"/{command}" in match.empty_help
+
+
+def test_unknown_commands_are_not_captured():
+    for text in ["/foo", "/bar something", "/unknown@BotName text", "plain text"]:
+        assert match_profile_route(text) is None
+
+
+def test_existing_hermes_builtins_are_not_captured():
+    builtins = [
+        "/help",
+        "/new",
+        "/stop",
+        "/approve",
+        "/deny",
+        "/commands",
+        "/status",
+        "/model",
+    ]
+
+    for text in builtins:
+        assert match_profile_route(text) is None
+
+
+def test_youtube_routes_to_research_and_adds_context_without_running_research():
+    match = match_profile_route("/youtube https://youtu.be/abc zusammenfassen")
+
+    assert match is not None
+    assert match.command == "youtube"
+    assert match.profile == "research"
+    assert match.label == "YouTube"
+    assert match.user_text == "https://youtu.be/abc zusammenfassen"
+    assert "YouTube-Kontext" in match.rewritten_text
+    assert "https://youtu.be/abc zusammenfassen" in match.rewritten_text
+    assert "Löse hier noch keine Recherche aus" in match.rewritten_text
+
+
+def test_wiki_routes_to_obsidian():
+    match = match_profile_route("/wiki Notiz suchen")
+
+    assert match is not None
+    assert match.profile == "obsidian"
+    assert match.label == "Wiki"
+
+
+def test_route_table_contains_no_duplicate_commands():
+    keys = list(PROFILE_ROUTES.keys())
+    route_commands = [route.command for route in PROFILE_ROUTES.values()]
+
+    assert len(keys) == len(set(keys))
+    assert len(route_commands) == len(set(route_commands))
+    assert set(keys) == set(route_commands)
