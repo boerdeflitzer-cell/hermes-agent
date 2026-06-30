@@ -69,7 +69,7 @@ Usage:
 import json
 import logging
 
-from hermes_constants import get_hermes_home, display_hermes_home
+from hermes_constants import get_hermes_home, display_hermes_home, get_skills_dir
 import os
 import re
 from enum import Enum
@@ -92,6 +92,23 @@ logger = logging.getLogger(__name__)
 # skills all coexist here without polluting the git repo.
 HERMES_HOME = get_hermes_home()
 SKILLS_DIR = HERMES_HOME / "skills"
+_IMPORTED_SKILLS_DIR = SKILLS_DIR
+
+
+def _get_local_skills_dir() -> Path:
+    """Return the active profile's local skills directory.
+
+    ``SKILLS_DIR`` historically captured ``HERMES_HOME / "skills"`` at module
+    import time.  Gateway profile routing changes ``get_hermes_home()`` via a
+    context-local override, so runtime reads must resolve the skills directory
+    dynamically.  Keep ``SKILLS_DIR`` as a compatibility hook for tests that
+    monkeypatch it: when it differs from the import-time value, treat it as an
+    explicit override; otherwise honor the current profile scope.
+    """
+    current = Path(globals().get("SKILLS_DIR", _IMPORTED_SKILLS_DIR))
+    if current != _IMPORTED_SKILLS_DIR:
+        return current
+    return get_skills_dir()
 
 # Anthropic-recommended limits for progressive disclosure efficiency
 MAX_NAME_LENGTH = 64
@@ -501,9 +518,9 @@ def _get_category_from_path(skill_path: Path) -> Optional[str]:
     For paths like: ~/.hermes/skills/mlops/axolotl/SKILL.md -> "mlops"
     Also works for external skill dirs configured via skills.external_dirs.
     """
-    # Try the module-level SKILLS_DIR first (respects monkeypatching in tests),
-    # then fall back to external dirs from config.
-    dirs_to_check = [SKILLS_DIR]
+    # Try the active profile's local skills dir first, then fall back to
+    # external dirs from config.
+    dirs_to_check = [_get_local_skills_dir()]
     try:
         from agent.skill_utils import get_external_skills_dirs
         dirs_to_check.extend(get_external_skills_dirs())
@@ -621,9 +638,10 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
     disabled = set() if skip_disabled else _get_disabled_skill_names()
 
     # Scan local dir first, then external dirs (local takes precedence)
+    local_skills_dir = _get_local_skills_dir()
     dirs_to_scan = []
-    if SKILLS_DIR.exists():
-        dirs_to_scan.append(SKILLS_DIR)
+    if local_skills_dir.exists():
+        dirs_to_scan.append(local_skills_dir)
     dirs_to_scan.extend(get_external_skills_dirs())
 
     for scan_dir in dirs_to_scan:
@@ -701,14 +719,14 @@ def skills_list(category: str = None, task_id: str = None) -> str:
         JSON string with minimal skill info: name, description, category
     """
     try:
-        if not SKILLS_DIR.exists():
-            SKILLS_DIR.mkdir(parents=True, exist_ok=True)
+        local_skills_dir = _get_local_skills_dir()
+        if not local_skills_dir.exists():
             return json.dumps(
                 {
                     "success": True,
                     "skills": [],
                     "categories": [],
-                    "message": f"No skills found. Skills directory created at {display_hermes_home()}/skills/",
+                    "message": f"No skills found. Skills directory does not exist at {display_hermes_home()}/skills/",
                 },
                 ensure_ascii=False,
             )
@@ -984,8 +1002,9 @@ def skill_view(
 
         # Build list of all skill directories to search
         all_dirs = []
-        if SKILLS_DIR.exists():
-            all_dirs.append(SKILLS_DIR)
+        local_skills_dir = _get_local_skills_dir()
+        if local_skills_dir.exists():
+            all_dirs.append(local_skills_dir)
         all_dirs.extend(get_external_skills_dirs())
 
         if not all_dirs:
@@ -1135,7 +1154,8 @@ def skill_view(
         # Security: warn if skill is loaded from outside trusted directories
         # (local skills dir + configured external_dirs are all trusted)
         _outside_skills_dir = True
-        _trusted_dirs = [SKILLS_DIR.resolve()]
+        local_skills_dir = _get_local_skills_dir()
+        _trusted_dirs = [local_skills_dir.resolve()]
         try:
             _trusted_dirs.extend(d.resolve() for d in all_dirs[1:])
         except Exception:
@@ -1375,7 +1395,7 @@ def skill_view(
             linked_files["scripts"] = script_files
 
         try:
-            rel_path = str(skill_md.relative_to(SKILLS_DIR))
+            rel_path = str(skill_md.relative_to(_get_local_skills_dir()))
         except ValueError:
             # External skill — use path relative to the skill's own parent dir
             rel_path = str(skill_md.relative_to(skill_md.parent.parent)) if skill_md.parent.parent else skill_md.name
