@@ -88,7 +88,7 @@ def test_existing_hermes_builtins_are_not_captured():
         assert match_profile_route(text) is None
 
 
-def test_youtube_routes_to_research_and_adds_context_without_running_research():
+def test_youtube_routes_to_research_and_starts_transcript_workflow():
     match = match_profile_route("/youtube https://youtu.be/abc zusammenfassen")
 
     assert match is not None
@@ -98,7 +98,12 @@ def test_youtube_routes_to_research_and_adds_context_without_running_research():
     assert match.user_text == "https://youtu.be/abc zusammenfassen"
     assert "YouTube-Kontext" in match.rewritten_text
     assert "https://youtu.be/abc zusammenfassen" in match.rewritten_text
-    assert "Löse hier noch keine Recherche aus" in match.rewritten_text
+    assert "Löse hier noch keine Recherche aus" not in match.rewritten_text
+    assert "Starte jetzt den YouTube-/Transcript-Workflow" in match.rewritten_text
+    assert "youtube-content Skill" in match.rewritten_text
+    assert "Transcript" in match.rewritten_text
+    assert "Standardformat für Sven" in match.rewritten_text
+    assert "Gib kein vollständiges Transcript aus" in match.rewritten_text
 
 
 def test_wiki_routes_to_obsidian():

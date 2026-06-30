@@ -39,10 +39,13 @@ class ProfileRouteMatch:
 
 
 YOUTUBE_CONTEXT = (
-    "YouTube-Kontext: Nutze den YouTube-/Transcript-Workflow, falls ein Link "
-    "oder Videohinweis vorhanden ist. Löse hier noch keine Recherche aus; diese "
-    "Notiz ist nur Kontext für den späteren Agent-Turn. Antworte in Telegram "
-    "kurz und strukturiert."
+    "YouTube-Kontext: Starte jetzt den YouTube-/Transcript-Workflow für den "
+    "angegebenen Link oder Videohinweis. Lade den youtube-content Skill, rufe "
+    "falls möglich ein Transcript ab und antworte im Standardformat für Sven. "
+    "Gib kein vollständiges Transcript aus. Wenn kein Transcript verfügbar ist, "
+    "sage das ehrlich und halluziniere nicht aus Titel/Beschreibung. Antworte "
+    "in Telegram kurz und strukturiert. Gib keine Finanzberatung, keine "
+    "Trading-Signale und speichere nichts in Obsidian ohne Freigabe."
 )
 
 
