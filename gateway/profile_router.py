@@ -48,6 +48,19 @@ YOUTUBE_CONTEXT = (
     "Trading-Signale und speichere nichts in Obsidian ohne Freigabe."
 )
 
+YOUTUBE_SAVE_CONFIRM_CONTEXT = (
+    "YouTube-Speicherbestätigung: Dies ist eine explizite Bestätigung für "
+    "eine bereits vorbereitete YouTube-Obsidian-Notiz im Research-Profil. "
+    "Speichere nur, wenn im aktuellen Research-Kontext eine passende "
+    "vorbereitete Notiz existiert. Prüfe die angegebene Video-ID gegen die "
+    "vorbereitete Notiz. Wenn keine passende vorbereitete Notiz existiert, "
+    "schreibe keine Datei und sage, dass keine vorbereitete Notiz gefunden "
+    "wurde. Speichere keine vollständigen Transcripts, überschreibe keine "
+    "bestehenden Dateien, gib keine Finanzberatung und keine Trading-Signale. "
+    "Wenn der Zielordner fehlt, lege ihn nur an, wenn genau dieser Zielordner "
+    "zuvor in der Vorschau genannt wurde."
+)
+
 
 PROFILE_ROUTES: Mapping[str, ProfileRoute] = {
     "trading": ProfileRoute(
@@ -83,6 +96,18 @@ PROFILE_ROUTES: Mapping[str, ProfileRoute] = {
             "Beispiel:\n/youtube https://youtu.be/abc bitte zusammenfassen."
         ),
         prepend_context=YOUTUBE_CONTEXT,
+    ),
+    "youtube-save-confirm": ProfileRoute(
+        command="youtube-save-confirm",
+        profile="research",
+        label="YouTube Save Confirm",
+        description="Bestätigt eine vorbereitete YouTube-Obsidian-Speicherung im Research-Profil.",
+        empty_help=(
+            "[YouTube Save Confirm]\n"
+            "Bitte sende die Video-ID der vorbereiteten YouTube-Notiz.\n\n"
+            "Beispiel:\n/youtube_save_confirm fH2fcWvUuXQ"
+        ),
+        prepend_context=YOUTUBE_SAVE_CONFIRM_CONTEXT,
     ),
     "code": ProfileRoute(
         command="code",
@@ -120,6 +145,14 @@ PROFILE_ROUTES: Mapping[str, ProfileRoute] = {
 }
 
 
+PROFILE_ROUTE_ALIASES: Mapping[str, str] = {
+    # Telegram Bot API command names allow lowercase letters, digits, and
+    # underscores, but not hyphens. Keep the internal/canonical route name
+    # stable while accepting Telegram's safe spelling.
+    "youtube_save_confirm": "youtube-save-confirm",
+}
+
+
 def _split_command_and_rest(text: str) -> tuple[str, str] | None:
     """Return normalized slash command and remainder, or None for non-commands.
 
@@ -152,7 +185,8 @@ def match_profile_route(text: str) -> ProfileRouteMatch | None:
         return None
 
     command, user_text = parsed
-    route = PROFILE_ROUTES.get(command)
+    canonical_command = PROFILE_ROUTE_ALIASES.get(command, command)
+    route = PROFILE_ROUTES.get(canonical_command)
     if route is None:
         return None
 
@@ -176,8 +210,10 @@ def match_profile_route(text: str) -> ProfileRouteMatch | None:
 
 __all__ = [
     "PROFILE_ROUTES",
+    "PROFILE_ROUTE_ALIASES",
     "ProfileRoute",
     "ProfileRouteMatch",
     "YOUTUBE_CONTEXT",
+    "YOUTUBE_SAVE_CONFIRM_CONTEXT",
     "match_profile_route",
 ]

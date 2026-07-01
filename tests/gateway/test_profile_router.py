@@ -12,13 +12,19 @@ ROUTE_CASES = {
         "YouTube",
         "https://youtu.be/abc zusammenfassen",
     ),
+    "/youtube-save-confirm fH2fcWvUuXQ": (
+        "youtube-save-confirm",
+        "research",
+        "YouTube Save Confirm",
+        "fH2fcWvUuXQ",
+    ),
     "/code Projekt prüfen": ("code", "coding", "Code", "Projekt prüfen"),
     "/office Text erstellen": ("office", "office", "Office", "Text erstellen"),
     "/wiki Notiz suchen": ("wiki", "obsidian", "Wiki", "Notiz suchen"),
 }
 
 
-def test_all_six_routes_match_expected_profile_label_and_text():
+def test_all_routes_match_expected_profile_label_and_text():
     for text, (command, profile, label, user_text) in ROUTE_CASES.items():
         match = match_profile_route(text)
 
@@ -64,11 +70,20 @@ def test_empty_commands_are_recognized_with_help_text():
         assert match.rewritten_text == ""
         assert match.empty is True
         assert route.label in match.empty_help
-        assert f"/{command}" in match.empty_help
+        if command == "youtube-save-confirm":
+            assert "/youtube_save_confirm" in match.empty_help
+        else:
+            assert f"/{command}" in match.empty_help
 
 
-def test_unknown_commands_are_not_captured():
-    for text in ["/foo", "/bar something", "/unknown@BotName text", "plain text"]:
+def test_unknown_commands_and_plain_confirm_text_are_not_captured():
+    for text in [
+        "/foo",
+        "/bar something",
+        "/unknown@BotName text",
+        "plain text",
+        "ja speichern",
+    ]:
         assert match_profile_route(text) is None
 
 
@@ -104,6 +119,34 @@ def test_youtube_routes_to_research_and_starts_transcript_workflow():
     assert "Transcript" in match.rewritten_text
     assert "Standardformat für Sven" in match.rewritten_text
     assert "Gib kein vollständiges Transcript aus" in match.rewritten_text
+
+
+def test_youtube_save_confirm_routes_to_research_and_preserves_video_id():
+    cases = [
+        "/youtube_save_confirm fH2fcWvUuXQ",
+        "/youtube_save_confirm@BotName fH2fcWvUuXQ",
+        "/youtube-save-confirm fH2fcWvUuXQ",
+    ]
+
+    for text in cases:
+        match = match_profile_route(text)
+
+        assert match is not None
+        assert match.command == "youtube-save-confirm"
+        assert match.profile == "research"
+        assert match.label == "YouTube Save Confirm"
+        assert match.user_text == "fH2fcWvUuXQ"
+        assert "YouTube-Speicherbestätigung" in match.rewritten_text
+        assert "bereits vorbereitete YouTube-Obsidian-Notiz" in match.rewritten_text
+        assert "Prüfe die angegebene Video-ID" in match.rewritten_text
+        assert "fH2fcWvUuXQ" in match.rewritten_text
+        assert "Speichere keine vollständigen Transcripts" in match.rewritten_text
+        assert "überschreibe keine bestehenden Dateien" in match.rewritten_text
+
+
+def test_control_commands_remain_unrouted_for_profile_router():
+    for text in ["/approve", "/deny", "/stop"]:
+        assert match_profile_route(text) is None
 
 
 def test_wiki_routes_to_obsidian():
